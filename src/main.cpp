@@ -2117,6 +2117,10 @@ class $modify(FCPlayLayer, PlayLayer) {
 };
 
 class $modify(FCPauseLayer, PauseLayer) {
+    static void onModify(auto& self) {
+        (void)self.setHookPriorityAfterPost("PauseLayer::customSetup", "geode.node-ids");
+    }
+
     void customSetup() {
         PauseLayer::customSetup();
         auto pl = PlayLayer::get();
@@ -2130,7 +2134,7 @@ class $modify(FCPauseLayer, PauseLayer) {
         });
         button->setID("achievements-button"_spr);
 
-        if (auto menu = getChildByID("left-button-menu")) {
+        if (auto menu = getChildByIDRecursive("left-button-menu")) {
             menu->addChild(button);
             menu->updateLayout();
             return;
