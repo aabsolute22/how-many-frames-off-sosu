@@ -7,8 +7,8 @@
     },
     "id": "taiagoglazer.how-many-frames-off",
     "name": "How Many Frames Off?",
-    "version": "v1.3.0",
-    "developer": "taiagoglazer",
+    "version": "v1.4.0",
+    "developers": ["taiagoglazer", "sosusoul"],
     "description": "When you die, shows how many frames early or late your click or release was.",
     "tags": ["gameplay", "utility"],
     "settings": {
@@ -88,6 +88,30 @@
                 "slider": true,
                 "input": true
             }
+        },
+        "max-time": {
+            "type": "int",
+            "name": "Search time limit (ms)",
+            "description": "The longest the search may take after a death. On very heavy levels it stops here and says 'about' instead of freezing the game.",
+            "default": 1000,
+            "min": 100,
+            "max": 5000,
+            "control": {"arrows": true, "arrow-step": 100, "slider": true, "input": true}
+        },
+        "achievements": {
+            "type": "bool",
+            "name": "Level achievements",
+            "description": "Remember where you get stuck on each level and give you an achievement when you finally get past it. The list is in the pause menu.",
+            "default": true
+        },
+        "achievement-tries": {
+            "type": "int",
+            "name": "Tries to count as stuck",
+            "description": "How many runs from the same start have to end without a new best before beating it counts as an achievement.",
+            "default": 25,
+            "min": 2,
+            "max": 1000,
+            "control": {"arrows": true, "slider": false, "input": true}
         },
         "debug": {
             "type": "bool",

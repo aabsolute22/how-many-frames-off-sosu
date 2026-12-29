@@ -29,7 +29,22 @@ The replay runs after you're already dead, so it can't change your attempt.
 | Only show for runs of at least % | 0 | Counts from where you started: at 20, 40 to 54 shows nothing, 40 to 87 does |
 | Show very far off | on | Turn off to hide the red "very far off" popup |
 | Popup size | 1.0 | 0.5 to 2.0 |
+| Search time limit | 1000 ms | The search stops here on very heavy levels and the popup says "about" |
+| Level achievements | on | Saves an achievement when you get past a spot you were stuck on |
+| Tries to count as stuck | 25 | How many runs without a new best make a spot count |
 | Show why it can't measure | on | Shows a grey popup with the reason when a death can't be measured |
+
+## Level achievements
+
+The mod keeps your best run and the number of failed runs for every start (0% and each start position) on every level. When a run beats a best that held for enough tries, you get an achievement: `Wall broken` from 25 tries, `Stubborn` from 100, `Obsessed` from 500, `Touch grass` from 1000. Beating the level from 0% always counts.
+
+A run that starts earlier and goes further also clears the walls inside it. Practice mode, platformer levels and noclip runs don't count. Your existing best on the level is taken into account, so you don't get achievements for progress you already had.
+
+The rules are in `src/progress.hpp` and have tests:
+
+```
+g++ -std=c++20 test/progress_test.cpp -o progress_test && ./progress_test
+```
 
 ## Limits
 

@@ -27,6 +27,8 @@
 #include <Geode/modify/RingObject.hpp>
 #include <Geode/modify/EffectGameObject.hpp>
 #include <Geode/modify/FMODAudioEngine.hpp>
+#include <Geode/modify/PauseLayer.hpp>
+#include <Geode/ui/MDPopup.hpp>
 
 #include <algorithm>
 #include <chrono>
@@ -39,11 +41,15 @@
 #include <set>
 #include <vector>
 
+#include "progress.hpp"
+
 using namespace geode::prelude;
 
 namespace {
 
 constexpr int kPopupTag = 0xF7A3E;
+constexpr int kAchievementTag = 0xF7A3F;
+constexpr size_t kListedAchievements = 50;
 constexpr int kMaxTicks = 600;        // history kept, about 2.5 s at 240 TPS
 constexpr int kPhysicsTPS = 240;      // GD 2.2 physics ticks per second
 constexpr int kClickWindow = 150;     // a click this many ticks before death still counts as "your click"
@@ -489,9 +495,13 @@ struct State {
     float startPercent = 0.f; // where this run started (start position or checkpoint)
     bool loggedSkip = false;
     std::set<std::pair<int, GameObject*>> survived;  // hits that didn't kill you (noclip), by tick
+    bool measure = true;
+    int runTicks = 0;
+    bool noclipped = false;
+    bool runEnded = false;
 };
 
-State g;
+State& g = *new State;
 bool g_simulating = false;
 bool g_simDied = false;
 GameObject* g_simKiller = nullptr;
@@ -543,9 +553,13 @@ float settingMinPercent() { return static_cast<float>(Mod::get()->getSettingValu
 bool settingMilliseconds() { return Mod::get()->getSettingValue<bool>("milliseconds"); }
 float settingMinRun() { return static_cast<float>(Mod::get()->getSettingValue<double>("min-run")); }
 float settingPopupScale() { return static_cast<float>(Mod::get()->getSettingValue<double>("popup-scale")); }
+int settingMaxTime() { return static_cast<int>(Mod::get()->getSettingValue<int64_t>("max-time")); }
+bool settingAchievements() { return Mod::get()->getSettingValue<bool>("achievements"); }
+int settingAchievementTries() { return static_cast<int>(Mod::get()->getSettingValue<int64_t>("achievement-tries")); }
 
 void resetHistory() {
     g = State{};
+    g.measure = settingEnabled();
 }
 
 Tick* tickAt(int i) {
@@ -960,6 +974,7 @@ struct Analysis {
     std::optional<Result> result;
     bool farOff = false;   // the replay matched, but nothing nearby would have saved you
     bool releaseCase = false; // the deciding input was a release (wave, ship holds)
+    bool cutShort = false;
     std::string failReason;
 };
 
@@ -1295,6 +1310,13 @@ Analysis analyze(GJBaseGameLayer* layer) {
     auto startFor = [&](double firstChange) {
         return std::clamp(static_cast<int>(std::floor(firstChange)) - 1, start, death - 1);
     };
+    auto const budget = std::chrono::milliseconds(settingMaxTime());
+    auto outOfTime = [&] {
+        if (std::chrono::steady_clock::now() - startedAt <= budget) return false;
+        out.cutShort = true;
+        return true;
+    };
+
     int offPath = 0;  // starts that died on the right tick but not on exactly your path
 
     // A start tick is trusted only if replaying your REAL inputs from it dies exactly
@@ -1331,8 +1353,10 @@ Analysis analyze(GJBaseGameLayer* layer) {
     // If this start can't be trusted, a slightly earlier one often can.
     auto trustedStart = [&](double firstChange) -> std::optional<int> {
         int s = startFor(firstChange);
-        for (int k = 0; k <= 16 && s - k >= start; ++k)
+        for (int k = 0; k <= 16 && s - k >= start; ++k) {
+            if (outOfTime()) return std::nullopt;
             if (trusted(s - k)) return s - k;
+        }
         return std::nullopt;
     };
 
@@ -1346,7 +1370,7 @@ Analysis analyze(GJBaseGameLayer* layer) {
             if (!died) return true;
             if (*died < death + kPastTicks) return false;
             // Heavy level: stop looking for extra clicks rather than freeze the game.
-            if (extra >= 2 || std::chrono::steady_clock::now() - startedAt > std::chrono::milliseconds(400)) return false;
+            if (extra >= 2 || std::chrono::steady_clock::now() - startedAt > std::min(budget, std::chrono::milliseconds(400))) return false;
             auto const& held = tickAt(s)->players[mine].holding;
             auto it = held.find(static_cast<int>(PlayerButton::Jump));
             bool down = it != held.end() && it->second;
@@ -1401,6 +1425,7 @@ Analysis analyze(GJBaseGameLayer* layer) {
                 if (std::abs(delta - prev) < 1e-6) break;   // can't move further this way
                 prev = delta;
                 if (std::abs(lastFail) >= limit()) break;   // already have a closer fix
+                if (outOfTime()) return;
                 auto from = trustedStart(firstOrig + std::min(0.0, delta));
                 if (!from) continue;                        // can't check this one reliably
                 int s = *from;
@@ -1429,6 +1454,7 @@ Analysis analyze(GJBaseGameLayer* layer) {
             if (prevT - t < 1e-6) break;
             prevT = t;
             if (now - lastFail >= limit()) break;
+            if (outOfTime()) return;
             auto from = trustedStart(t);
             if (!from) continue;
             int s = *from;
@@ -1490,7 +1516,9 @@ Analysis analyze(GJBaseGameLayer* layer) {
 
     out.result = best;
     if (!out.result) {
-        if (trustedCount == 0) {
+        if (out.cutShort) {
+            out.failReason = "level is too heavy, ran out of time";
+        } else if (trustedCount == 0) {
             out.failReason = firstBadDeath && *firstBadDeath >= 0
                 ? fmt::format("replay died {} ticks off", *firstBadDeath - death)
                 : std::string("replay survived");
@@ -1641,7 +1669,7 @@ void showFarOff(PlayLayer* layer, bool release) {
         kFarOffColor, std::nullopt);
 }
 
-void showResult(PlayLayer* layer, Result const& r) {
+void showResult(PlayLayer* layer, Result const& r, bool cutShort) {
     double frames = std::abs(r.ticks) * settingFrameRate() / static_cast<double>(kPhysicsTPS);
     bool late = r.ticks > 0;
     bool isRelease = r.kind == Kind::Release || r.kind == Kind::MissedRelease;
@@ -1650,6 +1678,7 @@ void showResult(PlayLayer* layer, Result const& r) {
     std::string amount = settingMilliseconds() ? fmt::format("{:.1f} ms {}", ms, late ? "late" : "early")
                                                : fmt::format("{:.2f} frames {}", frames, late ? "late" : "early");
     std::string input = isRelease ? "release" : "click";
+    if (cutShort) amount = "about " + amount;
 
     // Bigger miss than your frame window.
     if (frames > settingThreshold()) {
@@ -1668,6 +1697,151 @@ void showResult(PlayLayer* layer, Result const& r) {
     showPanel(layer, amount, sub, accent, late ? -boxes : boxes);
 }
 
+void showAchievement(PlayLayer* layer, progress::Achievement const& a) {
+    layer->removeChildByTag(kAchievementTag);
+
+    ccColor3B accent = {120, 255, 140};
+    if (a.tries >= 100) accent = {110, 220, 255};
+    if (a.tries >= 500) accent = {215, 140, 255};
+    if (a.beaten()) accent = {255, 215, 80};
+
+    auto root = CCNode::create();
+    root->setTag(kAchievementTag);
+    root->setID("achievement-popup"_spr);
+
+    auto title = CCLabelBMFont::create(
+        fmt::format("{}: {}", progress::rank(a), progress::range(a.from, a.to)).c_str(), "bigFont.fnt");
+    title->setScale(0.55f);
+    title->setColor(accent);
+
+    auto sub = CCLabelBMFont::create(progress::describe(a).c_str(), "chatFont.fnt");
+    sub->setScale(0.6f);
+    sub->setColor({220, 220, 220});
+
+    float width = std::max(title->getScaledContentSize().width, sub->getScaledContentSize().width) + 32.f;
+    auto bg = CCScale9Sprite::create("square02_001.png", {0, 0, 80, 80});
+    bg->setContentSize({width, 50.f});
+    bg->setColor({0, 0, 0});
+    bg->setOpacity(170);
+    root->addChild(bg);
+    title->setPosition({0, 9.f});
+    root->addChild(title);
+    sub->setPosition({0, -11.f});
+    root->addChild(sub);
+
+    auto win = CCDirector::get()->getWinSize();
+    root->setPosition({win.width / 2, 60.f});
+    root->setZOrder(1001);
+    layer->addChild(root);
+
+    constexpr float hold = 3.f;
+    fadeChildren(root, 0.15f, hold, 0.4f);
+    float scale = std::min(settingPopupScale(), (win.width - 20.f) / width);
+    root->setScale(0.7f * scale);
+    root->runAction(CCSequence::create(
+        CCEaseBackOut::create(CCScaleTo::create(0.3f, scale)),
+        CCDelayTime::create(hold + 0.3f),
+        CCRemoveSelf::create(),
+        nullptr
+    ));
+    FMODAudioEngine::sharedEngine()->playEffect("achievement_01.ogg");
+}
+
+// ---------- Achievements ----------
+
+progress::Level g_level;
+std::string g_levelKey;
+
+std::string levelKey(GJGameLevel* level) {
+    int id = level->m_levelID.value();
+    if (id > 0) return fmt::format("id-{}", id);
+    return "local-" + std::string(level->m_levelName);
+}
+
+int readInt(matjson::Value const& v, std::string_view key) {
+    return static_cast<int>(v[key].asInt().unwrapOr(0));
+}
+
+progress::Level readLevel(matjson::Value const& v) {
+    progress::Level level;
+    level.name = v["name"].asString().unwrapOr("");
+    if (v["starts"].isArray()) {
+        for (auto const& s : v["starts"])
+            level.starts[std::clamp(readInt(s, "from"), 0, 100)] = {std::clamp(readInt(s, "best"), 0, 100), std::max(0, readInt(s, "tries"))};
+    }
+    if (v["earned"].isArray()) {
+        for (auto const& a : v["earned"])
+            level.earned.push_back({readInt(a, "from"), readInt(a, "to"), readInt(a, "held"), readInt(a, "tries"), a["time"].asInt().unwrapOr(0)});
+    }
+    return level;
+}
+
+matjson::Value writeLevel(progress::Level const& level) {
+    auto starts = matjson::Value::array();
+    for (auto const& [from, s] : level.starts)
+        starts.push(matjson::makeObject({{"from", from}, {"best", s.best}, {"tries", s.tries}}));
+    auto earned = matjson::Value::array();
+    for (auto const& a : level.earned)
+        earned.push(matjson::makeObject({{"from", a.from}, {"to", a.to}, {"held", a.held}, {"tries", a.tries}, {"time", a.time}}));
+    return matjson::makeObject({{"name", level.name}, {"starts", starts}, {"earned", earned}});
+}
+
+void openLevel(GJGameLevel* level) {
+    g_levelKey = levelKey(level);
+    auto all = Mod::get()->getSavedValue<matjson::Value>("progress", matjson::Value::object());
+    g_level = all.contains(g_levelKey) ? readLevel(all[g_levelKey]) : progress::Level{};
+    g_level.name = level->m_levelName;
+    progress::seed(g_level, level->m_normalPercent.value());
+}
+
+void storeLevel() {
+    if (g_levelKey.empty() || g_level.starts.empty()) return;
+    auto all = Mod::get()->getSavedValue<matjson::Value>("progress", matjson::Value::object());
+    if (!all.isObject()) all = matjson::Value::object();
+    all[g_levelKey] = writeLevel(g_level);
+    Mod::get()->setSavedValue("progress", all);
+}
+
+void saveToDisk() {
+    storeLevel();
+    if (auto r = Mod::get()->saveData(); r.isErr()) log::warn("couldn't save achievements: {}", r.unwrapErr());
+}
+
+void endRun(PlayLayer* layer, float percent) {
+    if (g.runEnded) return;
+    g.runEnded = true;
+    if (!settingAchievements() || layer->m_isPracticeMode || layer->m_isPlatformer || g.runTicks == 0) return;
+    if (g.noclipped) {
+        log::info("run not counted for achievements: noclip");
+        return;
+    }
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    auto earned = progress::finishRun(g_level, static_cast<int>(g.startPercent), static_cast<int>(percent), settingAchievementTries(), now);
+    storeLevel();
+    if (!earned) return;
+    log::info("achievement: {} {} ({})", progress::rank(*earned), progress::range(earned->from, earned->to), progress::describe(*earned));
+    showAchievement(layer, *earned);
+    saveToDisk();
+}
+
+std::string achievementsText() {
+    std::string text;
+    auto walls = progress::walls(g_level, settingAchievementTries());
+    if (!walls.empty()) {
+        text += "### Stuck right now\n\n";
+        for (auto const& w : walls)
+            text += fmt::format("- <cr>{}</c> for {} tries\n", progress::range(w.from, w.at), w.tries);
+        text += "\n";
+    }
+    text += fmt::format("### Earned: {}\n\n", g_level.earned.size());
+    if (g_level.earned.empty())
+        text += fmt::format("Nothing yet. Die at the same spot {} times, then get past it.\n", settingAchievementTries());
+    size_t shown = 0;
+    for (auto it = g_level.earned.rbegin(); it != g_level.earned.rend() && shown < kListedAchievements; ++it, ++shown)
+        text += fmt::format("- <cg>{}</c> {}: {}\n", progress::range(it->from, it->to), progress::rank(*it), progress::describe(*it));
+    return text;
+}
+
 } // namespace
 
 // ---------- Hooks ----------
@@ -1683,6 +1857,8 @@ class $modify(FCBaseLayer, GJBaseGameLayer) {
     void processCommands(float dt, bool isHalfTick, bool isLastTick) {
         bool track = !g_simulating && static_cast<GJBaseGameLayer*>(PlayLayer::get()) == this && m_player1
             && !m_player1->m_isDead && !(m_gameState.m_isDualMode && m_player2 && m_player2->m_isDead) && !m_isPlatformer;
+        bool inRun = track && !g.runEnded;
+        track = inRun && g.measure;
         if (track) {
             g.ticks.emplace_back();
             ++g.tickCount;
@@ -1697,6 +1873,12 @@ class $modify(FCBaseLayer, GJBaseGameLayer) {
         GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
         g.inCommands = false;
 
+        // Where the run started. The first few ticks, in case GD updates the percent a step late.
+        if (inRun && !g.runEnded && g.runTicks < 4) {
+            ++g.runTicks;
+            g.startPercent = PlayLayer::get()->getCurrentPercent();
+        }
+
         // Snapshot after the command step: exactly the state the player physics starts from
         // this tick, with the level objects where this tick's triggers put them.
         if (track && !g.ticks.empty() && m_player1) {
@@ -1705,8 +1887,6 @@ class $modify(FCBaseLayer, GJBaseGameLayer) {
             t.dual = m_gameState.m_isDualMode && m_player2;
             if (t.dual) t.players[1] = PlayerSnap::take(m_player2);
             t.layer.read(this);
-            // Where the run started. The first few ticks, in case GD updates the percent a step late.
-            if (g.tickCount <= 4) g.startPercent = PlayLayer::get()->getCurrentPercent();
             noteOutside(this);
             t.outsideBefore = static_cast<int>(t.outside.size());
         }
@@ -1762,7 +1942,7 @@ class $modify(FCBaseLayer, GJBaseGameLayer) {
                 if (a.result) {
                     log::info("result: {:.3f} ticks {} (kind {})", std::abs(a.result->ticks),
                         a.result->ticks > 0 ? "late" : "early", static_cast<int>(a.result->kind));
-                    showResult(pl, *a.result);
+                    showResult(pl, *a.result, a.cutShort);
                 } else if (a.farOff) {
                     log::info("very far off ({})", a.failReason);
                     showFarOff(pl, a.releaseCase);
@@ -1872,7 +2052,15 @@ class $modify(FCPlayLayer, PlayLayer) {
 
     bool init(GJGameLevel* level, bool dontCreateObjects) {
         resetHistory();
+        openLevel(level);
         return PlayLayer::init(level, dontCreateObjects);
+    }
+
+    void onQuit() {
+        saveToDisk();
+        g_levelKey.clear();
+        resetHistory();
+        PlayLayer::onQuit();
     }
 
     void resetLevel() {
@@ -1894,6 +2082,7 @@ class $modify(FCPlayLayer, PlayLayer) {
         }
 
         bool wasDead = player && player->m_isDead;
+        float percent = getCurrentPercent();
         PlayLayer::destroyPlayer(player, object);
 
         if (object == m_anticheatSpike) return;
@@ -1901,11 +2090,13 @@ class $modify(FCPlayLayer, PlayLayer) {
         if (who < 0 || wasDead) return;
         if (!player->m_isDead) {
             // Noclip, or another mod cancelled the death.
+            g.noclipped = true;
             if (g.recording) g.survived.insert({g.tickCount - 1, object});
             if (!g.loggedSkip) log::info("no popup: something hit you but the player didn't die");
             g.loggedSkip = true;
             return;
         }
+        endRun(this, percent);
         if (!g.recording || m_isPlatformer) {
             log::info("death ignored: recording={} platformer={} ticks={}", g.recording, m_isPlatformer, g.tickCount);
             return;
@@ -1920,6 +2111,34 @@ class $modify(FCPlayLayer, PlayLayer) {
 
     void levelComplete() {
         g.recording = false;
+        endRun(this, 100.f);
         PlayLayer::levelComplete();
+    }
+};
+
+class $modify(FCPauseLayer, PauseLayer) {
+    void customSetup() {
+        PauseLayer::customSetup();
+        auto pl = PlayLayer::get();
+        if (!pl || pl->m_isPlatformer || !settingAchievements()) return;
+
+        CCNode* sprite = CCSprite::createWithSpriteFrameName("GJ_achBtn_001.png");
+        if (sprite) sprite->setScale(0.6f);
+        else sprite = ButtonSprite::create("Walls");
+        auto button = CCMenuItemExt::createSpriteExtra(sprite, [](CCMenuItemSpriteExtra*) {
+            MDPopup::create("Achievements", achievementsText(), "OK")->show();
+        });
+        button->setID("achievements-button"_spr);
+
+        if (auto menu = getChildByID("left-button-menu")) {
+            menu->addChild(button);
+            menu->updateLayout();
+            return;
+        }
+        auto menu = CCMenu::create();
+        menu->setID("achievements-menu"_spr);
+        menu->setPosition({28.f, CCDirector::get()->getWinSize().height / 2});
+        menu->addChild(button);
+        addChild(menu, 10);
     }
 };

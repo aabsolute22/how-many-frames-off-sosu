@@ -1,3 +1,12 @@
+# v1.4.0
+
+- New: level achievements. The mod remembers where you get stuck on each level, from 0% and from every start position. If 68-73% holds you for 25 tries or more and you then reach 74%, you get a "68-74%" achievement that is saved for that level.
+- New button in the pause menu: what you are stuck on right now and everything you have earned on this level.
+- New settings: turn achievements off, how many tries count as stuck, and a time limit for the search.
+- Very heavy levels can't freeze the game after a death anymore.
+- Nothing is recorded while the mod is turned off or after you beat the level.
+- Leaving a level now frees the recorded history.
+
 # v1.3.0
 
 - New setting: show milliseconds instead of frames.
